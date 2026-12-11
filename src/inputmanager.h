@@ -96,6 +96,7 @@ public:
 
 	InputManager(GMenu2X *gmenu2x, string conffile);
 	~InputManager();
+	void stopTimers();
 	void initJoysticks(bool reinit = false);
 
 	bool update(bool wait = true);

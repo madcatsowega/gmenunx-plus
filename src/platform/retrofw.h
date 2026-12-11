@@ -75,7 +75,7 @@ public:
 
 		system("[ -d /home/retrofw ] && mount -o remount,async /home/retrofw");
 #if defined(OPK_SUPPORT)
-		system("umount -fl /mnt &> /dev/null");
+		system("umount /mnt >/dev/null 2>&1 || umount -fl /mnt >/dev/null 2>&1");
 #endif
 
 		memdev = open("/dev/mem", O_RDWR);
@@ -345,15 +345,15 @@ public:
 	}
 
 	void setCPU(uint32_t mhz) {
-		if (getTVOut()) {
-			WARNING("Can't overclock when TV out is enabled.");
-			return;
-		}
 		mhz = constrain(mhz, cpu_min, cpu_max);
 		if (FILE *f = fopen("/proc/jz/clock", "w")) {
 			DEBUG("Setting clock via /proc/jz/clock to %d", mhz);
 			fprintf(f, "%u\n", mhz);
 			fclose(f);
+			return;
+		}
+		if (getTVOut()) {
+			WARNING("Can't overclock via /dev/mem when TV out is enabled.");
 			return;
 		}
 		if (memdev > 0) {

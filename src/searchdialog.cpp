@@ -593,7 +593,35 @@ void SearchDialog::updateMatches() {
 
 void SearchDialog::launchEntry(const SearchEntry &e) {
 	if (!e.link) return;
+	// Sync active menu section/link to the launched item so boot restore remembers it
+	if (gmenu2x->menu != NULL) {
+		int foundSec = -1, foundLink = -1;
+		const vector<string> &secs = gmenu2x->menu->getSections();
+		for (size_t s = 0; s < secs.size(); s++) {
+			linklist *ll = gmenu2x->menu->sectionLinks((int)s);
+			if (!ll) continue;
+			for (size_t l = 0; l < ll->size(); l++) {
+				if (ll->at(l) == e.link) {
+					if (foundSec < 0 || secs[s] != "recents") {
+						foundSec = (int)s;
+						foundLink = (int)l;
+					}
+					if (secs[s] != "recents") break;
+				}
+			}
+			if (foundSec >= 0 && secs[foundSec] != "recents") break;
+		}
+		if (foundSec >= 0) {
+			gmenu2x->menu->setSectionIndex(foundSec);
+			gmenu2x->menu->setLinkIndex(foundLink);
+			gmenu2x->confInt["lastSection"] = foundSec;
+			gmenu2x->confInt["lastLink"] = foundLink;
+		}
+	}
 	if (e.isRom) {
+		gmenu2x->confInt["selectorElement"] = -1;
+		gmenu2x->confStr["selectorDir"] = e.romDir;
+		gmenu2x->writeTmp();
 		e.link->launch(e.romFile, e.romDir);
 	} else {
 		e.link->run();

@@ -331,17 +331,35 @@ void LinkApp::selector(int startSelection, string selectorDir) {
 		params = trim(params + " " + bd.getParams(bd.selected));
 
 		launch(bd.getFile(bd.selected), bd.getDir());
+	} else {
+		// User backed out of selector: clear pending selector auto-open so next boot
+		// does not jump back into this ROM list unexpectedly.
+		gmenu2x->confInt["selectorElement"] = -1;
+		gmenu2x->confStr["selectorDir"] = "";
 	}
 }
 
 void LinkApp::launch(const string &selectedFile, string dir) {
-	MessageBox mb(gmenu2x, gmenu2x->tr["Launching"] + " " + this->getTitle(), this->getIconPath());
-	mb.setAutoHide(1);
-	mb.exec();
+	{
+		MessageBox mb(gmenu2x, gmenu2x->tr["Launching"] + " " + this->getTitle(), this->getIconPath());
+		mb.setAutoHide(1);
+		mb.exec();
+	}
+
+	// Stop all SDL timers and join the SDL timer thread BEFORE any system()/fork()
+	// calls (mount/remount/sync) or object teardown to prevent uClibc multithreaded
+	// fork mutex deadlocks and timer-callback use-after-free crashes.
+	gmenu2x->stopTimers();
 
 	string command = cmdclean(exec);
 
 	if (selectedFile.empty()) {
+		gmenu2x->confInt["selectorElement"] = -1;
+		gmenu2x->confStr["selectorDir"] = "";
+		if (gmenu2x->menu != NULL) {
+			gmenu2x->confInt["lastSection"] = gmenu2x->menu->getSectionIndex();
+			gmenu2x->confInt["lastLink"] = gmenu2x->menu->getLinkIndex();
+		}
 		gmenu2x->writeTmp();
 	} else {
 		if (dir.empty()) {
@@ -378,8 +396,11 @@ void LinkApp::launch(const string &selectedFile, string dir) {
 	}
 
 	if (package_type == PKG_OPK) {
-		string opk_mount = "umount -fl /mnt &> /dev/null; mount -o loop " + command + " /mnt";
-		system(opk_mount.c_str());
+		string opk_mount = "umount /mnt >/dev/null 2>&1 || umount -fl /mnt >/dev/null 2>&1; mount -o loop " + command + " /mnt";
+		int mrc = system(opk_mount.c_str());
+		if (mrc != 0) {
+			ERROR("Failed to mount OPK '%s' (rc=%d)", command.c_str(), mrc);
+		}
 		chdir("/mnt"); // Set correct working directory
 
 		command = "/mnt/" + params;
@@ -404,8 +425,6 @@ void LinkApp::launch(const string &selectedFile, string dir) {
 	} // else, well.. we are no worse off :)
 
 	if (params != "") command += " " + params;
-
-	if (getCPU() != gmenu2x->platform->cpu_menu) gmenu2x->platform->setCPU(getCPU());
 
 	if (getGamma() != 0 && getGamma() != gmenu2x->confInt["gamma"]) {
 		gmenu2x->platform->setGamma(getGamma());
@@ -447,7 +466,9 @@ void LinkApp::launch(const string &selectedFile, string dir) {
 
 	if (getTerminal()) gmenu2x->platform->enableTerminal();
 
-	gmenu2x->quit(false);
+	// Apply target CPU clock AFTER SDL_Quit() and all SD/MMC writes & sync() finish.
+	int targetCpu = getCPU();
+	gmenu2x->quit(false, targetCpu);
 
 	// execle("/bin/sh", "/bin/sh", "-c", command.c_str(), NULL, environ);
 	execlp("/bin/sh", "/bin/sh", "-c", command.c_str(), NULL);

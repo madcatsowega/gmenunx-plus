@@ -38,6 +38,7 @@ static uint32_t lastKeyDownTick[SDLK_LAST] = {0};
 static uint32_t nextRepeatTick = 0;
 static const uint32_t KEY_DEBOUNCE_MS = 60;
 static uint32_t _hardwareMonitor(unsigned int interval = 0, void *param = NULL) {
+	if (!GMenu2X::instance || !GMenu2X::instance->input) return interval ? interval : 1000;
 	return GMenu2X::instance->input->hardwareMonitor();
 }
 static uint32_t keyRepeatTick(uint32_t interval, void *param) {
@@ -149,9 +150,13 @@ gmenu2x(gmenu2x) {
 	f.close();
 }
 
+void InputManager::stopTimers() {
+	if (timer) { SDL_RemoveTimer(timer); timer = NULL; }
+	if (hardwareMonitorTimer) { SDL_RemoveTimer(hardwareMonitorTimer); hardwareMonitorTimer = NULL; }
+}
+
 InputManager::~InputManager() {
-	SDL_RemoveTimer(timer); timer = NULL;
-	SDL_RemoveTimer(hardwareMonitorTimer); hardwareMonitorTimer = NULL;
+	stopTimers();
 	for (uint32_t x = 0; x < joysticks.size(); x++)
 		if (SDL_JoystickOpened(x))
 			SDL_JoystickClose(joysticks[x]);
@@ -318,22 +323,15 @@ void InputManager::dropEvents(bool drop_timer) {
 	}
 }
 
-uint32_t pushEventEnd(uint32_t interval, void *action) {
-	SDL_Event event;
-	event.type = SDL_KEYUP;
-	event.key.state = SDL_RELEASED;
-	event.key.keysym.sym = (SDLKey)((size_t)action - UDC_CONNECT + SDLK_WORLD_0);
-	SDL_PushEvent(&event);
-	return 0;
-}
-
 void InputManager::pushEvent(size_t action) {
+	// Never call SDL_AddTimer from inside hardwareMonitor() (triggers SDL 1.2
+	// list_changed timer bug). dropEvents() clears virtual hardware keystate on
+	// every update(), so a single KEYDOWN is self-clearing and never latches.
 	SDL_Event event;
 	event.type = SDL_KEYDOWN;
 	event.key.state = SDL_PRESSED;
 	event.key.keysym.sym = (SDLKey)(action - UDC_CONNECT + SDLK_WORLD_0);
 	SDL_PushEvent(&event);
-	SDL_AddTimer(50, pushEventEnd, (void*)action);
 }
 
 void InputManager::setInterval(int ms, int action) {
@@ -417,35 +415,35 @@ uint32_t InputManager::hardwareMonitor() {
 		if (devices_ != devices) {
 			devices_ = devices;
 			pushEvent(JOYSTICK_CONNECT);
-			return 200;
+			return 1000;
 		}
 
 		udc = gmenu2x->platform->getUDC();
 		if (udc_ != udc) {
 			udc_ = udc;
 			pushEvent(udc);
-			return 200;
+			return 1000;
 		}
 
 		volume_mode = gmenu2x->platform->getVolumeMode(gmenu2x->confInt["globalVolume"]);
 		if (volume_mode_ != volume_mode) {
 			volume_mode_ = volume_mode;
 			pushEvent(PHONES_CONNECT);
-			return 200;
+			return 1000;
 		}
 
 		tvout = gmenu2x->platform->getTVOutStatus();
 		if (tvout_ != tvout) {
 			tvout_ = tvout;
 			pushEvent(tvout);
-			return 200;
+			return 1000;
 		}
 
 		mmc = gmenu2x->platform->getMMC();
 		if (mmc_ != mmc) {
 			mmc_ = mmc;
 			pushEvent(mmc);
-			return 200;
+			return 1000;
 		}
 	}
 

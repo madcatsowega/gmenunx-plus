@@ -49,6 +49,7 @@ static const uint8_t FONT_5X7[][5] = {
 	/* 23:'B' */ {0x7F, 0x49, 0x49, 0x49, 0x36},
 	/* 24:'A' */ {0x7E, 0x11, 0x11, 0x11, 0x7E},
 	/* 25:'T' */ {0x01, 0x01, 0x7F, 0x01, 0x01},
+	/* 26:'G' */ {0x3E, 0x41, 0x49, 0x49, 0x7A},
 };
 
 static int glyph_index(char c) {
@@ -69,6 +70,7 @@ static int glyph_index(char c) {
 		case 'B': case 'b': return 23;
 		case 'A': case 'a': return 24;
 		case 'T': case 't': return 25;
+		case 'G': case 'g': return 26;
 		default: return 0;
 	}
 }
@@ -84,12 +86,23 @@ static uint64_t last_sample_ns = 0;
 static uint32_t frame_count = 0;
 static int cur_fps = 0;
 static int cur_cpu_pct = 0;
+static int cur_aux_active = 0;
+static int cur_aux_pct = 0;
+static int cur_gpu_active = 0;
+static int cur_gpu_pct = 0;
 static int cur_mhz = 0;
 static uint64_t prev_cpu_total = 0;
 static uint64_t prev_cpu_idle = 0;
+static uint64_t prev_aux_busy = 0;
+static uint64_t prev_aux_total = 0;
+static uint64_t prev2_aux_busy = 0;
+static uint64_t prev2_aux_total = 0;
+static int aux_hist_valid = 0;
+static uint64_t prev_gpu_busy_us = 0;
+static int gpu_prev_valid = 0;
 
 static char hud_fps_str[16] = "--FPS";
-static char hud_rest_str[32] = " --% ---M";
+static char hud_rest_str[48] = " --% ---M";
 
 /* Real SDL 1.2 pointers */
 typedef int (*fn_SDL_Flip)(SDL_Surface *);
@@ -176,6 +189,71 @@ static void sample_cpu_pct(void) {
 	prev_cpu_idle = idle_all;
 }
 
+static void sample_aux_pct(void) {
+	FILE *f = fopen("/proc/jz_aux_stat", "r");
+	if (!f) {
+		cur_aux_active = 0;
+		aux_hist_valid = 0;
+		return;
+	}
+	int active = 0;
+	unsigned long long busy = 0, total = 0;
+	int n = fscanf(f, "active=%d busy=%llu total=%llu", &active, &busy, &total);
+	fclose(f);
+	if (n < 3 || !active) {
+		cur_aux_active = 0;
+		cur_aux_pct = 0;
+		aux_hist_valid = 0;
+		return;
+	}
+	cur_aux_active = 1;
+	/* Use 2-tick (~1s) rolling window over 250 Hz kernel samples for steady readout */
+	if (aux_hist_valid >= 2 && total > prev2_aux_total) {
+		uint64_t dt = (uint64_t)total - prev2_aux_total;
+		uint64_t db = ((uint64_t)busy >= prev2_aux_busy) ? ((uint64_t)busy - prev2_aux_busy) : 0;
+		cur_aux_pct = (int)((db * 100ull + (dt >> 1)) / dt);
+		if (cur_aux_pct > 100) cur_aux_pct = 100;
+	} else if (aux_hist_valid >= 1 && total > prev_aux_total) {
+		uint64_t dt = (uint64_t)total - prev_aux_total;
+		uint64_t db = ((uint64_t)busy >= prev_aux_busy) ? ((uint64_t)busy - prev_aux_busy) : 0;
+		cur_aux_pct = (int)((db * 100ull + (dt >> 1)) / dt);
+		if (cur_aux_pct > 100) cur_aux_pct = 100;
+	}
+	prev2_aux_busy = prev_aux_busy;
+	prev2_aux_total = prev_aux_total;
+	prev_aux_busy = (uint64_t)busy;
+	prev_aux_total = (uint64_t)total;
+	if (aux_hist_valid < 2) aux_hist_valid++;
+}
+
+static void sample_gpu_pct(uint64_t dt_ns) {
+	FILE *f = fopen("/proc/gc200_stat", "r");
+	if (!f) {
+		cur_gpu_active = 0;
+		gpu_prev_valid = 0;
+		return;
+	}
+	int active = 0;
+	unsigned long long busy_us = 0, submits = 0;
+	int n = fscanf(f, "active=%d busy_us=%llu submits=%llu", &active, &busy_us, &submits);
+	fclose(f);
+	if (n < 2 || !active) {
+		cur_gpu_active = 0;
+		cur_gpu_pct = 0;
+		gpu_prev_valid = 0;
+		return;
+	}
+	cur_gpu_active = 1;
+	uint64_t dt_us = dt_ns / 1000ull;
+	if (gpu_prev_valid && dt_us > 0 && (uint64_t)busy_us >= prev_gpu_busy_us) {
+		uint64_t db = (uint64_t)busy_us - prev_gpu_busy_us;
+		cur_gpu_pct = (int)((db * 100ull + (dt_us >> 1)) / dt_us);
+		if (cur_gpu_pct > 100) cur_gpu_pct = 100;
+	}
+	prev_gpu_busy_us = (uint64_t)busy_us;
+	gpu_prev_valid = 1;
+}
+
 static void hud_init_once(void) {
 	if (hud_inited) return;
 	hud_inited = 1;
@@ -204,6 +282,8 @@ static void hud_init_once(void) {
 
 	cur_mhz = read_jz_mhz();
 	sample_cpu_pct();
+	sample_aux_pct();
+	sample_gpu_pct(0);
 	last_sample_ns = monotonic_ns();
 }
 
@@ -219,13 +299,37 @@ static void hud_on_frame(void) {
 		frame_count = 0;
 		last_sample_ns = now;
 		sample_cpu_pct();
+		sample_aux_pct();
+		sample_gpu_pct(dt_ns);
 		cur_mhz = read_jz_mhz();
 
 		snprintf(hud_fps_str, sizeof(hud_fps_str), "%2dFPS", cur_fps);
-		if (cur_mhz > 0) {
-			snprintf(hud_rest_str, sizeof(hud_rest_str), " %2d%% %dM", cur_cpu_pct, cur_mhz);
+		if (cur_aux_active && cur_gpu_active) {
+			if (cur_mhz > 0)
+				snprintf(hud_rest_str, sizeof(hud_rest_str), " C:%2d%% A:%2d%% G:%2d%% %dM",
+				         cur_cpu_pct, cur_aux_pct, cur_gpu_pct, cur_mhz);
+			else
+				snprintf(hud_rest_str, sizeof(hud_rest_str), " C:%2d%% A:%2d%% G:%2d%%",
+				         cur_cpu_pct, cur_aux_pct, cur_gpu_pct);
+		} else if (cur_aux_active) {
+			if (cur_mhz > 0)
+				snprintf(hud_rest_str, sizeof(hud_rest_str), " C:%2d%% A:%2d%% %dM",
+				         cur_cpu_pct, cur_aux_pct, cur_mhz);
+			else
+				snprintf(hud_rest_str, sizeof(hud_rest_str), " C:%2d%% A:%2d%%",
+				         cur_cpu_pct, cur_aux_pct);
+		} else if (cur_gpu_active) {
+			if (cur_mhz > 0)
+				snprintf(hud_rest_str, sizeof(hud_rest_str), " C:%2d%% G:%2d%% %dM",
+				         cur_cpu_pct, cur_gpu_pct, cur_mhz);
+			else
+				snprintf(hud_rest_str, sizeof(hud_rest_str), " C:%2d%% G:%2d%%",
+				         cur_cpu_pct, cur_gpu_pct);
 		} else {
-			snprintf(hud_rest_str, sizeof(hud_rest_str), " %2d%%", cur_cpu_pct);
+			if (cur_mhz > 0)
+				snprintf(hud_rest_str, sizeof(hud_rest_str), " %2d%% %dM", cur_cpu_pct, cur_mhz);
+			else
+				snprintf(hud_rest_str, sizeof(hud_rest_str), " %2d%%", cur_cpu_pct);
 		}
 	}
 }

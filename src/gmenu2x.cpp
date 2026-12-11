@@ -61,7 +61,8 @@ using std::ofstream;
 using std::stringstream;
 using namespace fastdelegate;
 
-#define sync() sync(); system("sync &");
+// Use real POSIX sync() directly — never spawn a background `system("sync &")`
+// child process while SDL threads or game launch mounts are active.
 
 string prevDateTime = "", newDateTime = "";
 
@@ -98,27 +99,54 @@ int main(int /*argc*/, char * /*argv*/[]) {
 }
 
 GMenu2X::~GMenu2X() {
-	writeConfig();
+	if (menu != NULL) {
+		writeConfig();
+	}
 }
 
-void GMenu2X::quit(bool all) {
-	s->flip(); // single flush
+void GMenu2X::stopTimers() {
+	if (powerManager != NULL) {
+		powerManager->stopDaemon();
+	}
+	if (input != NULL) {
+		input->stopTimers();
+	}
+	if (SDL_WasInit(SDL_INIT_TIMER)) {
+		SDL_QuitSubSystem(SDL_INIT_TIMER);
+	}
+}
 
-	powerManager->clearTimer();
+void GMenu2X::quit(bool all, int targetCpu) {
+	// Stop all timers and join SDL's timer thread BEFORE flushing/deleting objects
+	// so no background callback can race with teardown or fork()/exec().
+	stopTimers();
 
-	writeConfig();
+	if (s != NULL) {
+		s->flip(); // single flush
+	}
 
-	delete input;
-	delete menu;
-	delete s;
-	delete font;
-	delete titlefont;
+	if (menu != NULL) {
+		writeConfig();
+	}
+
+	delete input; input = NULL;
+	delete menu; menu = NULL;
+	delete s; s = NULL;
+	delete font; font = NULL;
+	delete titlefont; titlefont = NULL;
+	delete powerManager; powerManager = NULL;
 
 	SDL_Quit();
 
 	fflush(NULL);
+	sync();
 
-	delete platform;
+	// Apply game CPU clock last, after all SDL threads and SD/MMC I/O are idle.
+	if (targetCpu > 0 && platform != NULL && targetCpu != (int)platform->cpu_menu) {
+		platform->setCPU(targetCpu);
+	}
+
+	delete platform; platform = NULL;
 
 	if (all) {
 		quit_all(0);
@@ -201,14 +229,55 @@ bool GMenu2X::inputCommonActions(bool &inputAction) {
 		}
 	}
 
+	if (powerManager->poweroffPending && !anyRealInput) {
+		setVolume(0);
+		quit(false);
+		sync();
+		execlp("/sbin/poweroff", "/sbin/poweroff", NULL);
+		return true;
+	}
+
+	if (powerManager->suspendPending && !anyRealInput) {
+		powerManager->doSuspend(1);
+		s->box(0, 0, platform->w, platform->h, 0, 0, 0, 255);
+		s->flip();
+		while (true) {
+			if (input->update()) {
+				if (powerManager->poweroffPending) {
+					setVolume(0);
+					quit(false);
+					sync();
+					execlp("/sbin/poweroff", "/sbin/poweroff", NULL);
+					return true;
+				}
+				bool woke = false;
+				bool hwEvent = false;
+				for (int a = 0; a < NUM_ACTIONS; a++) {
+					if (a != WAKE_UP && input->isActive(a)) {
+						woke = true;
+						if (a >= UDC_CONNECT) hwEvent = true;
+						break;
+					}
+				}
+				if (woke) {
+					powerManager->doSuspend(0);
+					if (!hwEvent) {
+						input->dropEvents();
+						input->setActive(WAKE_UP);
+						return true;
+					}
+					break;
+				}
+			}
+		}
+	}
+
 	if (powerManager->suspendActive) {
 		if (anyRealInput) {
-			// Any button press or hardware event immediately wakes from low-power idle
 			powerManager->doSuspend(0);
 			input->dropEvents();
 			input->setActive(WAKE_UP);
 		} else {
-			// Idle redraw event: safely blank screen on main thread
 			s->box(0, 0, platform->w, platform->h, 0, 0, 0, 255);
 			s->flip();
 		}
@@ -237,6 +306,13 @@ bool GMenu2X::inputCommonActions(bool &inputAction) {
 			// Sleep in SDL_WaitEvent (0% CPU) until any real button/hardware event wakes us
 			while (true) {
 				if (input->update()) {
+					if (powerManager->poweroffPending) {
+						setVolume(0);
+						quit(false);
+						sync();
+						execlp("/sbin/poweroff", "/sbin/poweroff", NULL);
+						return true;
+					}
 					bool woke = false;
 					for (int a = 0; a < NUM_ACTIONS; a++) {
 						if (a != WAKE_UP && input->isActive(a)) { woke = true; break; }
@@ -452,6 +528,8 @@ void GMenu2X::initMenu() {
 		}
 	}
 	menu->setLinkIndex(targetLink);
+	confInt["lastSection"] = menu->getSectionIndex();
+	confInt["lastLink"] = menu->getLinkIndex();
 }
 
 void GMenu2X::settings() {
@@ -679,6 +757,9 @@ void GMenu2X::readConfig(string conffile, bool defaults) {
 		confStr["saveSelection"] = "File";
 		confInt["section"] = 0;
 		confInt["link"] = 0;
+		confInt["lastSection"] = -1;
+		confInt["lastLink"] = -1;
+		confInt["selectorElement"] = -1;
 		confInt["skinBackdrops"] = 0;
 		confStr["homePath"] = home_path("../");
 		confInt["globalVolume"] = 60;
@@ -708,9 +789,6 @@ void GMenu2X::readConfig(string conffile, bool defaults) {
 				confStr[name] = value.substr(1, value.length() - 2);
 			else
 				confInt[name] = atoi(value.c_str());
-
-			if (name == "section") confInt["lastSection"] = confInt["section"];
-			else if (name == "link") confInt["lastLink"] = confInt["link"];
 		}
 		f.close();
 	}
@@ -748,8 +826,8 @@ void GMenu2X::readConfig(string conffile, bool defaults) {
 void GMenu2X::writeConfig() {
 	if (confStr["saveSelection"] != "OFF" && menu != NULL) {
 		if (confStr["saveSelection"] == "File") {
-			confInt["section"] = confInt["lastSection"] ? confInt["lastSection"] : menu->getSectionIndex();
-			confInt["link"] = confInt["lastLink"] ? confInt["lastLink"] : menu->getLinkIndex();
+			confInt["section"] = (confInt["lastSection"] >= 0) ? confInt["lastSection"] : menu->getSectionIndex();
+			confInt["link"] = (confInt["lastLink"] >= 0) ? confInt["lastLink"] : menu->getLinkIndex();
 		} else {
 			confInt["section"] = menu->getSectionIndex();
 			confInt["link"] = menu->getLinkIndex();

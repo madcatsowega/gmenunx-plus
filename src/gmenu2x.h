@@ -121,7 +121,8 @@ public:
 
 	GMenu2X();
 	~GMenu2X();
-	void quit(bool all = true);
+	void stopTimers();
+	void quit(bool all = true, int targetCpu = 0);
 	void settings();
 	void poweroffDialog();
 	void resetSettings();
