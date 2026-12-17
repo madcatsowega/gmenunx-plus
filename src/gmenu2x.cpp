@@ -24,6 +24,10 @@
 #include <algorithm>
 #include <stdlib.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <linux/input.h>
 
 #include "linkapp.h"
 #include "fonthelper.h"
@@ -76,6 +80,152 @@ static void quit_all(int err) {
 	exit(err);
 }
 
+static bool key_held_on_boot(void) {
+	int fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+	if (fd < 0) return false;
+	unsigned char keybits[(KEY_MAX + 7) / 8];
+	memset(keybits, 0, sizeof(keybits));
+	bool cancel = false;
+	if (ioctl(fd, EVIOCGKEY(sizeof(keybits)), keybits) >= 0) {
+		/* Hold B (KEY_LEFTALT) or SELECT (KEY_ESC) during boot to cancel auto-resume */
+		if ((keybits[KEY_LEFTALT / 8] & (1 << (KEY_LEFTALT % 8))) ||
+		    (keybits[KEY_ESC / 8] & (1 << (KEY_ESC % 8)))) {
+			cancel = true;
+		}
+	}
+	close(fd);
+	return cancel;
+}
+
+static void gmenu_resume_log(const char *msg) {
+	FILE *f = fopen("/home/retrofw/.resume_debug.log", "a");
+	if (!f) return;
+	fprintf(f, "[gmenu %lld pid=%d] %s\n", (long long)time(NULL), (int)getpid(), msg);
+	fflush(f);
+	fsync(fileno(f));
+	fclose(f);
+}
+
+static void tryAutoResume(void) {
+	/* If rs97-qamd is mid-shutdown, park quietly so we never consume .resume_session! */
+	if (file_exists("/tmp/rs97_shutting_down")) {
+		gmenu_resume_log("shutting_down flag present -> parking");
+		while (1) sleep(60);
+	}
+
+	unlink("/tmp/active_session.env");
+
+	const char *resumePath = "/home/retrofw/.resume_session";
+	ifstream f(resumePath);
+	if (!f.is_open()) return;
+	gmenu_resume_log("found /home/retrofw/.resume_session");
+
+	if (key_held_on_boot()) {
+		f.close();
+		unlink(resumePath);
+		sync();
+		gmenu_resume_log("cancelled by key_held_on_boot()");
+		INFO("Auto-resume cancelled by user key hold.");
+		return;
+	}
+
+	string title, execPath, workdir, command, homePath, romFile, romDir;
+	int pkgType = 0, clockMhz = 0, scaleMode = -1;
+	string line;
+	while (getline(f, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		string::size_type pos = line.find('=');
+		if (pos == string::npos) continue;
+		string k = line.substr(0, pos);
+		string v = line.substr(pos + 1);
+		if (k == "TITLE") title = v;
+		else if (k == "EXEC") execPath = v;
+		else if (k == "PACKAGE_TYPE") pkgType = atoi(v.c_str());
+		else if (k == "WORKDIR") workdir = v;
+		else if (k == "COMMAND") command = v;
+		else if (k == "CLOCK") clockMhz = atoi(v.c_str());
+		else if (k == "SCALEMODE") scaleMode = atoi(v.c_str());
+		else if (k == "HOME_PATH") homePath = v;
+		else if (k == "ROM_FILE") romFile = v;
+		else if (k == "ROM_DIR") romDir = v;
+	}
+	f.close();
+
+	/* Wait briefly if external SD (/media/...) is still mounting during early boot */
+	if (!execPath.empty() && execPath.compare(0, 7, "/media/") == 0 && !file_exists(execPath)) {
+		gmenu_resume_log(("waiting for external SD mount: " + execPath).c_str());
+		for (int w = 0; w < 30 && !file_exists(execPath); w++) {
+			usleep(100000);
+		}
+	}
+
+	/* One-shot consume before launching so a crashing game can never cause a boot loop */
+	unlink(resumePath);
+	sync();
+
+	if (command.empty() || execPath.empty() || !file_exists(execPath)) {
+		gmenu_resume_log(("skipped: empty or missing exec=" + execPath + " cmd=" + command).c_str());
+		WARNING("Auto-resume skipped: missing command or target '%s'", execPath.c_str());
+		return;
+	}
+
+	if (pkgType == 1) {
+		string opk_mount = "umount /mnt >/dev/null 2>&1 || umount -fl /mnt >/dev/null 2>&1; losetup -d /dev/loop1 >/dev/null 2>&1; mount -o loop " +
+		                   cmdclean(execPath) + " /mnt";
+		int mrc = system(opk_mount.c_str());
+		if (mrc != 0) {
+			gmenu_resume_log(("mount failed rc=" + std::to_string(mrc) + " exec=" + execPath).c_str());
+			ERROR("Auto-resume failed to mount OPK '%s'", execPath.c_str());
+			return;
+		}
+		chdir("/mnt");
+	} else if (!workdir.empty()) {
+		chdir(workdir.c_str());
+	}
+
+	if (scaleMode >= 0) {
+		FILE *sf = fopen("/proc/jz/ipu", "w");
+		if (sf) { fprintf(sf, "%d\n", scaleMode); fclose(sf); }
+	}
+	if (clockMhz >= 240 && clockMhz <= 660) {
+		FILE *cf = fopen("/proc/jz/clock", "w");
+		if (cf) { fprintf(cf, "%d\n", clockMhz); fclose(cf); }
+	}
+
+	/* Re-publish active session for rs97-qamd using our PID (preserved across exec!) */
+	{
+		ofstream af("/tmp/active_session.env");
+		if (af.is_open()) {
+			af << "PID=" << (int)getpid() << "\n"
+			   << "TITLE=" << title << "\n"
+			   << "EXEC=" << execPath << "\n"
+			   << "PACKAGE_TYPE=" << pkgType << "\n"
+			   << "WORKDIR=" << workdir << "\n"
+			   << "COMMAND=" << command << "\n"
+			   << "CLOCK=" << clockMhz << "\n"
+			   << "SCALEMODE=" << scaleMode << "\n"
+			   << "HOME_PATH=" << homePath << "\n"
+			   << "ROM_FILE=" << romFile << "\n"
+			   << "ROM_DIR=" << romDir << "\n";
+			af.close();
+		}
+	}
+
+	setenv("RS97_AUTO_RESUME", "1", 1);
+	if (!homePath.empty() && dir_exists(homePath)) {
+		setenv("HOME", homePath.c_str(), 1);
+	}
+
+	gmenu_resume_log(("exec: " + command).c_str());
+	INFO("Auto-resuming '%s': %s", title.c_str(), command.c_str());
+	string execCmd = "exec " + command;
+	execlp("/bin/sh", "/bin/sh", "-c", execCmd.c_str(), NULL);
+
+	/* Fallback if exec failed */
+	gmenu_resume_log("execlp failed!");
+	unlink("/tmp/active_session.env");
+}
+
 int main(int /*argc*/, char * /*argv*/[]) {
 	INFO("Starting GMenuNX...");
 
@@ -90,6 +240,8 @@ int main(int /*argc*/, char * /*argv*/[]) {
 		ioctl(fd, KDSKBMODE, K_XLATE);
 		close(fd);
 	}
+
+	tryAutoResume();
 
 	usleep(1000);
 
@@ -378,7 +530,7 @@ bool GMenu2X::inputCommonActions(bool &inputAction) {
 	} else if (input->isActive(VOLUP) || input->isActive(VOLDOWN)) {
 		setVolume(confInt["globalVolume"], true);
 
-	} else if (input->isActive(BACKLIGHT)) {
+	} else if (input->isActive(BACKLIGHT) && !file_exists("/tmp/rs97_toast.sock")) {
 		setBacklight(confInt["backlight"], true);
 
 	} else if (input->isActive(UDC_CONNECT)) {
@@ -574,7 +726,7 @@ void GMenu2X::settings() {
 	}
 
 	sd.addSetting((MenuSettingInt *)(new MenuSettingInt(this, tr["Suspend timeout"], tr["Seconds until suspend the device when inactive"], &confInt["backlightTimeout"], 30, 0, 300))->setOff(9));
-	sd.addSetting(new MenuSettingInt(this, tr["Power timeout"], tr["Minutes to poweroff system if inactive"], &confInt["powerTimeout"], 10, 1, 300));
+	sd.addSetting((MenuSettingInt *)(new MenuSettingInt(this, tr["Power timeout"], tr["Minutes to poweroff system if inactive"], &confInt["powerTimeout"], 10, 0, 300))->setOff(0));
 	sd.addSetting(new MenuSettingInt(this, tr["Menu clock"], tr["Set menu CPU speed in MHz (lower saves battery)"], &confInt["cpuMenu"], 420, 240, 600, 30));
 	sd.addSetting(new MenuSettingInt(this, tr["Backlight"], tr["Set LCD backlight"], &confInt["backlight"], 70, 1, 100, 1, MakeDelegate(this, &GMenu2X::updateBacklightSetting)));
 	sd.addSetting(new MenuSettingInt(this, tr["Audio volume"], tr["Set the default audio volume"], &confInt["globalVolume"], 60, 0, 100));
@@ -808,7 +960,7 @@ void GMenu2X::readConfig(string conffile, bool defaults) {
 	}
 
 	evalIntConf(&confInt["backlightTimeout"], 30, 0, 300);
-	evalIntConf(&confInt["powerTimeout"], 10, 1, 300);
+	evalIntConf(&confInt["powerTimeout"], 10, 0, 300);
 	evalIntConf(&confInt["outputLogs"], 0, 0, 1 );
 	evalIntConf(&confInt["cpuMenu"], 420, 240, 600);
 	evalIntConf(&confInt["globalVolume"], 60, 0, 100 );

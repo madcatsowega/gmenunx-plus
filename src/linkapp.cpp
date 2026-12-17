@@ -384,17 +384,19 @@ void LinkApp::launch(const string &selectedFile, string dir) {
 
 	gmenu2x->addRecent(this, selectedFile, dir, params);
 
+	string sessionTitle = selectedFile.empty() ? title : clean_rom_title(selectedFile, true);
+	if (sessionTitle.empty()) sessionTitle = selectedFile.empty() ? title : base_name(selectedFile, true);
+
 	// Track playtime for games/ROMs (skip settings/applications utilities)
 	{
 		string curSec = (gmenu2x->menu != NULL) ? gmenu2x->menu->getSection() : "";
 		bool track = !selectedFile.empty() || (curSec != "settings" && curSec != "applications" && selectordir.empty());
 		if (track) {
-			string playTitle = selectedFile.empty() ? title : clean_rom_title(selectedFile, true);
-			if (playTitle.empty()) playTitle = selectedFile.empty() ? title : base_name(selectedFile, true);
-			gmenu2x->playStats.beginSession(exec, params, playTitle);
+			gmenu2x->playStats.beginSession(exec, params, sessionTitle);
 		}
 	}
 
+	string workdir = dir_name(exec);
 	if (package_type == PKG_OPK) {
 		string opk_mount = "umount /mnt >/dev/null 2>&1 || umount -fl /mnt >/dev/null 2>&1; mount -o loop " + command + " /mnt";
 		int mrc = system(opk_mount.c_str());
@@ -402,6 +404,7 @@ void LinkApp::launch(const string &selectedFile, string dir) {
 			ERROR("Failed to mount OPK '%s' (rc=%d)", command.c_str(), mrc);
 		}
 		chdir("/mnt"); // Set correct working directory
+		workdir = "/mnt";
 
 		command = "/mnt/" + params;
 		params = "";
@@ -426,6 +429,8 @@ void LinkApp::launch(const string &selectedFile, string dir) {
 
 	if (params != "") command += " " + params;
 
+	string rawCommand = command;
+
 	if (getGamma() != 0 && getGamma() != gmenu2x->confInt["gamma"]) {
 		gmenu2x->platform->setGamma(getGamma());
 	}
@@ -435,6 +440,7 @@ void LinkApp::launch(const string &selectedFile, string dir) {
 	command = gmenu2x->platform->hwPreLinkLaunch() + command;
 
 	// Optional in-game Performance HUD (LD_PRELOAD zero-flicker FPS/CPU/MHz overlay)
+	string hudPreload, hudPos, hudMhz;
 	if (!gmenu2x->confStr["perfHud"].empty() && gmenu2x->confStr["perfHud"] != "OFF") {
 		string hudSrc = data_path("libperfhud.so");
 		if (!file_exists(hudSrc)) hudSrc = "/home/retrofw/apps/gmenu2x-plus/libperfhud.so";
@@ -445,30 +451,62 @@ void LinkApp::launch(const string &selectedFile, string dir) {
 				chmod(hudDst.c_str(), 0755);
 			}
 			int launchMhz = getCPU() > 0 ? getCPU() : gmenu2x->platform->cpu_link;
-			command = "LD_PRELOAD=" + hudDst +
-			          " GMENUNX_HUD_POS=\"" + gmenu2x->confStr["perfHud"] + "\"" +
-			          " GMENUNX_CPU_MHZ=" + std::to_string(launchMhz) + " " + command;
+			hudPreload = hudDst;
+			hudPos = gmenu2x->confStr["perfHud"];
+			hudMhz = std::to_string(launchMhz);
 		}
 	}
 
-	if (gmenu2x->confInt["outputLogs"]) {
+	bool useLogs = (gmenu2x->confInt["outputLogs"] != 0);
+	if (useLogs) {
 		params = "echo " + cmdclean(command) + " > " + cmdclean(home_path("log.txt"));
 		system(params.c_str());
 		command += " 2>&1 | tee -a " + cmdclean(home_path("log.txt"));
 	}
 
-	// params = this->getHomeDir();
-	params = gmenu2x->confStr["homePath"];
-
-	if (!params.empty() && dir_exists(params)) {
-		command = "HOME=" + params + " " + command;
-	}
+	string homeDirPath = gmenu2x->confStr["homePath"];
 
 	if (getTerminal()) gmenu2x->platform->enableTerminal();
 
 	// Apply target CPU clock AFTER SDL_Quit() and all SD/MMC writes & sync() finish.
+	// Copy all LinkApp member fields BEFORE gmenu2x->quit() destroys `menu` (and `this`)!
 	int targetCpu = getCPU();
+	int targetScale = scalemode;
+	int pkgTypeVal = (int)package_type;
+	string execCopy = exec;
 	gmenu2x->quit(false, targetCpu);
+
+	// Publish active session ticket for rs97-qamd (Drop-Down QAM header & Power-Off Snapshot/Resume)
+	{
+		ofstream af("/tmp/active_session.env");
+		if (af.is_open()) {
+			af << "PID=" << (int)getpid() << "\n"
+			   << "TITLE=" << sessionTitle << "\n"
+			   << "EXEC=" << execCopy << "\n"
+			   << "PACKAGE_TYPE=" << pkgTypeVal << "\n"
+			   << "WORKDIR=" << workdir << "\n"
+			   << "COMMAND=" << rawCommand << "\n"
+			   << "CLOCK=" << targetCpu << "\n"
+			   << "SCALEMODE=" << targetScale << "\n"
+			   << "HOME_PATH=" << homeDirPath << "\n"
+			   << "ROM_FILE=" << selectedFile << "\n"
+			   << "ROM_DIR=" << dir << "\n";
+			af.close();
+		}
+	}
+
+	if (!homeDirPath.empty() && dir_exists(homeDirPath)) {
+		setenv("HOME", homeDirPath.c_str(), 1);
+	}
+	if (!hudPreload.empty()) {
+		setenv("LD_PRELOAD", hudPreload.c_str(), 1);
+		setenv("GMENUNX_HUD_POS", hudPos.c_str(), 1);
+		setenv("GMENUNX_CPU_MHZ", hudMhz.c_str(), 1);
+	}
+
+	if (!useLogs) {
+		command = "exec " + command;
+	}
 
 	// execle("/bin/sh", "/bin/sh", "-c", command.c_str(), NULL, environ);
 	execlp("/bin/sh", "/bin/sh", "-c", command.c_str(), NULL);
