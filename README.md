@@ -104,3 +104,9 @@ Released under the **GNU General Public License v2.0** ([COPYING](COPYING)).
 
 - Built directly upon [**RetroFW / GMenuNX**](https://github.com/retrofw/gmenunx) (v2.3) by Pingflood, Jutley, TonyJih, Steward-Fu, and the RetroFW team.
 - Originally based on **GMenu2X** by Massimiliano "Ryo" Torromeo.
+
+---
+
+## About This Project
+
+This is a personal hobby project built for my own RS-97 Plus using AI-assisted workflows, with all features and builds tested on real hardware. I'm sharing it as-is in case others find it useful, but I'm not accepting pull requests or providing ongoing support / issue triage. Feel free to fork the repository and adapt it however you like!
