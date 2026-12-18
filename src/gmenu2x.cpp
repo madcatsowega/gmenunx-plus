@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <linux/input.h>
+#include <linux/soundcard.h>
 
 #include "linkapp.h"
 #include "fonthelper.h"
@@ -190,6 +191,51 @@ static void tryAutoResume(void) {
 	if (clockMhz >= 240 && clockMhz <= 660) {
 		FILE *cf = fopen("/proc/jz/clock", "w");
 		if (cf) { fprintf(cf, "%d\n", clockMhz); fclose(cf); }
+	}
+
+	/*
+	 * Cold-boot hardware init normally done by GMenu2X::GMenu2X() + RetroFW():
+	 * JZ4760B jz4760_i2s boots with HP_POWER_EN=0 (speaker amp off) and DLV volume=0
+	 * until SOUND_MIXER_WRITE_VOLUME is issued on /dev/mixer!
+	 */
+	{
+		system("[ -d /home/retrofw ] && mount -o remount,async /home/retrofw");
+
+		int globalVol = 60;
+		int backlightVal = 70;
+		ifstream cf(home_path("gmenunx.conf"));
+		if (cf.is_open()) {
+			string cl;
+			while (getline(cf, cl)) {
+				if (!cl.empty() && cl.back() == '\r') cl.pop_back();
+				string::size_type eq = cl.find('=');
+				if (eq == string::npos) continue;
+				string ck = cl.substr(0, eq);
+				string cv = cl.substr(eq + 1);
+				if (ck == "globalVolume") globalVol = atoi(cv.c_str());
+				else if (ck == "backlight") backlightVal = atoi(cv.c_str());
+			}
+			cf.close();
+		}
+		if (globalVol < 0) globalVol = 0;
+		if (globalVol > 100) globalVol = 100;
+		if (backlightVal < 1) backlightVal = 1;
+		if (backlightVal > 100) backlightVal = 100;
+
+		int mixer_rc = -1;
+		int mfd = open("/dev/mixer", O_RDWR);
+		if (mfd >= 0) {
+			int vol = (globalVol << 8) | globalVol;
+			mixer_rc = ioctl(mfd, SOUND_MIXER_WRITE_VOLUME, &vol);
+			close(mfd);
+		}
+		FILE *bf = fopen("/proc/jz/backlight", "w");
+		if (bf) { fprintf(bf, "%d\n", backlightVal); fclose(bf); }
+
+		char hwmsg[96];
+		snprintf(hwmsg, sizeof(hwmsg), "hw init: globalVolume=%d mixer_rc=%d backlight=%d",
+		         globalVol, mixer_rc, backlightVal);
+		gmenu_resume_log(hwmsg);
 	}
 
 	/* Re-publish active session for rs97-qamd using our PID (preserved across exec!) */
