@@ -114,6 +114,12 @@ static void tryAutoResume(void) {
 		while (1) sleep(60);
 	}
 
+	/* Commit any cleanly-closed pre-poweroff PlayStats session (or discard stale cross-boot session) */
+	{
+		PlayStats ps;
+		ps.finishPendingSession();
+	}
+
 	unlink("/tmp/active_session.env");
 
 	const char *resumePath = "/home/retrofw/.resume_session";
@@ -130,7 +136,7 @@ static void tryAutoResume(void) {
 		return;
 	}
 
-	string title, execPath, workdir, command, homePath, romFile, romDir;
+	string title, execPath, workdir, command, homePath, romFile, romDir, playStatsKey;
 	int pkgType = 0, clockMhz = 0, scaleMode = -1;
 	string line;
 	while (getline(f, line)) {
@@ -149,6 +155,7 @@ static void tryAutoResume(void) {
 		else if (k == "HOME_PATH") homePath = v;
 		else if (k == "ROM_FILE") romFile = v;
 		else if (k == "ROM_DIR") romDir = v;
+		else if (k == "PLAYSTATS_KEY") playStatsKey = v;
 	}
 	f.close();
 
@@ -253,8 +260,17 @@ static void tryAutoResume(void) {
 			   << "HOME_PATH=" << homePath << "\n"
 			   << "ROM_FILE=" << romFile << "\n"
 			   << "ROM_DIR=" << romDir << "\n";
+			if (!playStatsKey.empty()) {
+				af << "PLAYSTATS_KEY=" << playStatsKey << "\n";
+			}
 			af.close();
 		}
+	}
+
+	/* Start fresh monotonic PlayStats session for the resumed play segment */
+	if (!playStatsKey.empty()) {
+		PlayStats ps;
+		ps.beginSessionByKey(playStatsKey, title, true);
 	}
 
 	setenv("RS97_AUTO_RESUME", "1", 1);

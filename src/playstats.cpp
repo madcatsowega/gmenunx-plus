@@ -30,6 +30,15 @@ double PlayStats::readUptimeSeconds() {
 	return up;
 }
 
+string PlayStats::readBootId() {
+	FILE *f = fopen("/proc/sys/kernel/random/boot_id", "r");
+	if (!f) return "";
+	char buf[64] = "";
+	if (!fgets(buf, sizeof(buf), f)) buf[0] = '\0';
+	fclose(f);
+	return trim(string(buf));
+}
+
 string PlayStats::makeKey(const string &exec, const string &params) {
 	return lowercase(trim(exec) + "|" + trim(params));
 }
@@ -94,9 +103,14 @@ void PlayStats::save() {
 
 void PlayStats::beginSession(const string &exec, const string &params, const string &title) {
 	if (exec.empty()) return;
+	beginSessionByKey(makeKey(exec, params), title, false);
+}
+
+void PlayStats::beginSessionByKey(const string &key, const string &title, bool isResume) {
+	if (key.empty()) return;
 	double up = readUptimeSeconds();
 	uint64_t nowEpoch = (uint64_t)time(NULL);
-	string key = makeKey(exec, params);
+	string bootId = readBootId();
 
 	string path = home_path("session.tmp");
 	ofstream f(path.c_str(), std::ios_base::out | std::ios_base::trunc);
@@ -104,7 +118,9 @@ void PlayStats::beginSession(const string &exec, const string &params, const str
 	f << (uint64_t)up << '\t'
 	  << nowEpoch << '\t'
 	  << cleanField(key) << '\t'
-	  << cleanField(title) << '\n';
+	  << cleanField(title) << '\t'
+	  << cleanField(bootId) << '\t'
+	  << (isResume ? 1 : 0) << '\n';
 	f.close();
 	sync();
 }
@@ -125,36 +141,65 @@ void PlayStats::finishPendingSession() {
 	split(cols, line, "\t");
 	if (cols.size() < 4) return;
 
-	uint64_t startUp = strtoull(cols[0].c_str(), NULL, 10);
-	uint64_t startEpoch = strtoull(cols[1].c_str(), NULL, 10);
-	string key = cols[2];
-	string title = cols[3];
-
-	if (key.empty()) return;
-
-	double nowUp = readUptimeSeconds();
-	uint64_t nowEpoch = (uint64_t)time(NULL);
-
-	// Prefer monotonic /proc/uptime so an unset RTC never corrupts playtime
 	uint32_t elapsed = 0;
-	if (nowUp > 0.0 && startUp > 0 && (uint64_t)nowUp >= startUp) {
-		uint64_t diff = (uint64_t)nowUp - startUp;
-		if (diff <= 86400) elapsed = (uint32_t)diff;
-	} else if (nowEpoch >= startEpoch) {
-		uint64_t diff = nowEpoch - startEpoch;
-		if (diff <= 43200) elapsed = (uint32_t)diff;
+	string key;
+	string title;
+	uint64_t stampEpoch = (uint64_t)time(NULL);
+	bool isResume = false;
+
+	if (cols[0] == "CLOSED") {
+		/* Cleanly closed by rs97-qamd right before Snapshot Power-Off with exact monotonic elapsed secs */
+		uint64_t closedSecs = strtoull(cols[1].c_str(), NULL, 10);
+		key = cols[2];
+		title = cols[3];
+		if (cols.size() > 4) {
+			uint64_t e = strtoull(cols[4].c_str(), NULL, 10);
+			if (e > 0) stampEpoch = e;
+		}
+		if (cols.size() > 5) isResume = (atoi(cols[5].c_str()) != 0);
+		if (closedSecs <= 86400) elapsed = (uint32_t)closedSecs;
+	} else {
+		uint64_t startUp = strtoull(cols[0].c_str(), NULL, 10);
+		uint64_t startEpoch = strtoull(cols[1].c_str(), NULL, 10);
+		key = cols[2];
+		title = cols[3];
+		string sessBootId = (cols.size() > 4) ? trim(cols[4]) : "";
+		if (cols.size() > 5) isResume = (atoi(cols[5].c_str()) != 0);
+
+		string curBootId = readBootId();
+		bool sameBoot = true;
+		if (!sessBootId.empty() && !curBootId.empty() && sessBootId != curBootId) {
+			/* Session came from a previous boot without clean close (e.g., hard power cut) -> discard! */
+			sameBoot = false;
+			INFO("PlayStats: discarding stale cross-boot session for '%s'", title.c_str());
+		}
+
+		double nowUp = readUptimeSeconds();
+		if (sameBoot && nowUp > 0.0 && startUp > 0 && (uint64_t)nowUp >= startUp) {
+			uint64_t diff = (uint64_t)nowUp - startUp;
+			/* For legacy 4-col session.tmp without boot_id, guard against cross-reboot epoch jump */
+			if (sessBootId.empty() && startEpoch > 100000 && stampEpoch > startEpoch) {
+				uint64_t wallDiff = stampEpoch - startEpoch;
+				if (wallDiff > diff + 180) {
+					diff = 0;
+				}
+			}
+			if (diff <= 86400) elapsed = (uint32_t)diff;
+		}
+		/* Never fall back to wall-clock (nowEpoch - startEpoch) when uptime wrapped across a reboot! */
 	}
 
-	// Ignore instantaneous crashes (< 3s) or invalid reboot wrap
-	if (elapsed < 3) return;
+	if (key.empty() || elapsed < 3) return;
 
 	PlayStatEntry &e = entries[key];
 	e.key = key;
 	if (!title.empty()) e.title = title;
 	e.totalSeconds += elapsed;
-	e.launches += 1;
+	if (!isResume || e.launches == 0) {
+		e.launches += 1;
+	}
 	// Monotonically increasing stamp even if RTC is unset
-	uint64_t stamp = (nowEpoch > 100000) ? nowEpoch : (e.lastPlayed + 1);
+	uint64_t stamp = (stampEpoch > 100000) ? stampEpoch : (e.lastPlayed + 1);
 	if (stamp <= e.lastPlayed) stamp = e.lastPlayed + 1;
 	e.lastPlayed = stamp;
 

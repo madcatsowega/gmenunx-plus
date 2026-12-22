@@ -388,11 +388,13 @@ void LinkApp::launch(const string &selectedFile, string dir) {
 	if (sessionTitle.empty()) sessionTitle = selectedFile.empty() ? title : base_name(selectedFile, true);
 
 	// Track playtime for games/ROMs (skip settings/applications utilities)
+	string playStatsKey;
 	{
 		string curSec = (gmenu2x->menu != NULL) ? gmenu2x->menu->getSection() : "";
 		bool track = !selectedFile.empty() || (curSec != "settings" && curSec != "applications" && selectordir.empty());
 		if (track) {
-			gmenu2x->playStats.beginSession(exec, params, sessionTitle);
+			playStatsKey = PlayStats::makeKey(exec, params);
+			gmenu2x->playStats.beginSessionByKey(playStatsKey, sessionTitle, false);
 		}
 	}
 
@@ -491,6 +493,9 @@ void LinkApp::launch(const string &selectedFile, string dir) {
 			   << "HOME_PATH=" << homeDirPath << "\n"
 			   << "ROM_FILE=" << selectedFile << "\n"
 			   << "ROM_DIR=" << dir << "\n";
+			if (!playStatsKey.empty()) {
+				af << "PLAYSTATS_KEY=" << playStatsKey << "\n";
+			}
 			af.close();
 		}
 	}

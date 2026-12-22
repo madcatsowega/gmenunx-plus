@@ -22,6 +22,7 @@ private:
 	void load();
 	void save();
 	static double readUptimeSeconds();
+	static std::string readBootId();
 
 public:
 	static std::string makeKey(const std::string &exec, const std::string &params);
@@ -29,6 +30,7 @@ public:
 
 	void ensureLoaded();
 	void beginSession(const std::string &exec, const std::string &params, const std::string &title);
+	void beginSessionByKey(const std::string &key, const std::string &title, bool isResume = false);
 	void finishPendingSession();
 
 	const PlayStatEntry *get(const std::string &exec, const std::string &params);
