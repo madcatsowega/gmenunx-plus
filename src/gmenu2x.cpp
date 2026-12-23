@@ -195,7 +195,7 @@ static void tryAutoResume(void) {
 		FILE *sf = fopen("/proc/jz/ipu", "w");
 		if (sf) { fprintf(sf, "%d\n", scaleMode); fclose(sf); }
 	}
-	if (clockMhz >= 240 && clockMhz <= 660) {
+	if (clockMhz >= 240 && clockMhz <= 816) {
 		FILE *cf = fopen("/proc/jz/clock", "w");
 		if (cf) { fprintf(cf, "%d\n", clockMhz); fclose(cf); }
 	}
